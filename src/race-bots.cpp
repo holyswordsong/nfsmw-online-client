@@ -519,6 +519,8 @@ constexpr Glyph glyphs[]={
  {'A',{14,17,17,31,17,17,17}}, {'B',{30,17,17,30,17,17,30}},
  {'C',{14,17,16,16,16,17,14}}, {'D',{30,17,17,17,17,17,30}},
  {'E',{31,16,16,30,16,16,31}}, {'G',{14,17,16,23,17,17,15}},
+ {'I',{14,4,4,4,4,4,14}}, {'H',{17,17,17,31,17,17,17}}, {'V',{17,17,17,17,17,10,4}},
+ {'W',{17,17,17,21,21,21,10}}, {'Y',{17,17,10,4,4,4,4}},
  {'L',{16,16,16,16,16,16,31}}, {'N',{17,25,25,21,19,19,17}},
  {'O',{14,17,17,17,17,17,14}}, {'P',{30,17,17,30,16,16,16}},
  {'R',{30,17,17,30,20,18,17}}, {'S',{15,16,16,14,1,1,30}},
@@ -542,12 +544,35 @@ void label(size_t& n,float x,float y,float scale,const char* text) {
         }
     }
 }
-using EndScene=HRESULT(STDMETHODCALLTYPE*)(IDirect3DDevice9*);
-EndScene originalEnd=nullptr;
-HRESULT STDMETHODCALLTYPE drawRoom(IDirect3DDevice9* dev) {
+bool ghostOverlay=false, ghostDrawn=false;
+void __cdecl drawWorldGhosts() {
+    at<void(__cdecl*)()>(0x6CFCE0)();
+    if (ghostOverlay || *at<int*>(0x925E90)!=6) return;
     View v=view();
-    if (v.race && *at<int*>(0x925E90)==6) drawReplayCars(dev,v.race);
-    if(v.game && v.capable && !v.race && *at<int*>(0x925E90)==3) {
+    if (v.race) ghostDrawn=drawReplayCars(*at<IDirect3DDevice9**>(0x982BDC),v.race,false);
+}
+void __cdecl drawRoom(int phase) {
+    at<void(__cdecl*)(int)>(0x6E6E40)(phase);
+    auto dev=*at<IDirect3DDevice9**>(0x982BDC);
+    bool world=ghostDrawn;
+    ghostDrawn=false;
+    if (!dev) return;
+    View v=view();
+    static bool held=false;
+    static DWORD changedAt;
+    static int changedRace;
+    if (v.race && *at<int*>(0x925E90)==6) {
+        if (!world) drawReplayCars(dev,v.race,true);
+        bool pressed=focused() && GetAsyncKeyState(VK_F8)<0;
+        if (pressed && !held) {
+            ghostOverlay=!ghostOverlay;
+            changedAt=GetTickCount(); changedRace=v.race;
+            logLine("Race %d: ghost overlay=%d",v.race,ghostOverlay);
+        }
+        held=pressed;
+    } else held=false;
+    bool notice=v.race && changedRace==v.race && GetTickCount()-changedAt<3500;
+    if(notice || (v.game && v.capable && !v.race && *at<int*>(0x925E90)==3)) {
         D3DVIEWPORT9 vp{};
         IDirect3DStateBlock9* saved=nullptr;
         if(SUCCEEDED(dev->GetViewport(&vp)) && SUCCEEDED(dev->CreateStateBlock(D3DSBT_ALL,&saved))) {
@@ -555,8 +580,14 @@ HRESULT STDMETHODCALLTYPE drawRoom(IDirect3DDevice9* dev) {
                 const float scale=vp.Width>=960?2.f:1.f;
                 char title[80];
                 const char* controls=v.host?"   CTRL+PGUP / PGDN":"";
-                sprintf_s(title,"BOTS %d%s",v.bots,controls);
-                bool soloStart=v.host && v.humans==1 && v.bots;
+                if (notice) {
+                    Locked guard;
+                    const char* mode=ghostOverlay?"OVERLAY":"WORLD";
+                    if(replay.opened)
+                        sprintf_s(title,"%s   GHOSTS %d/%d",mode,replay.index,replay.count);
+                    else sprintf_s(title,"%s   GHOSTS PENDING",mode);
+                } else sprintf_s(title,"BOTS %d%s",v.bots,controls);
+                bool soloStart=!notice && v.host && v.humans==1 && v.bots;
                 const float x=vp.X+12.f, y=vp.Y+12.f;
                 size_t n=0;
                 box(n,x,y,(strlen(title)*6+8)*scale,(soloStart?23:13)*scale,0xff20242b);
@@ -579,17 +610,6 @@ HRESULT STDMETHODCALLTYPE drawRoom(IDirect3DDevice9* dev) {
             saved->Release();
         }
     }
-    return originalEnd(dev);
-}
-void attachRoomHint() {
-    if(originalEnd) return;
-    auto dev=*at<IDirect3DDevice9**>(0x982BDC);
-    if(!dev) return;
-    auto slot=&(*reinterpret_cast<EndScene**>(dev))[42];
-    DWORD old;
-    if(!VirtualProtect(slot,sizeof(*slot),PAGE_READWRITE,&old)) return;
-    originalEnd=*slot; *slot=drawRoom;
-    VirtualProtect(slot,sizeof(*slot),old,&old);
 }
 
 void* hostMenu=nullptr;
@@ -631,7 +651,6 @@ void __cdecl frameTick(int elapsed) {
             tracedRace=v.race; lastFlow=flow; lastSession=session; lastHandshake=handshake;
         }
     } else tracedRace=0;
-    if(v.game && v.capable) attachRoomHint();
     int request;
     {Locked guard; request=requestedStart; requestedStart=0;}
     if(request && request==v.game && v.host && v.capable && !v.race && v.bots && v.humans==1) {
@@ -647,6 +666,7 @@ void __cdecl frameTick(int elapsed) {
 
 struct GameCall {uintptr_t site,expected; const void* callback;};
 const GameCall calls[]={
+    {0x6DF1E1,0x6CFCE0,drawWorldGhosts},{0x6E75A7,0x6E6E40,drawRoom},
     {0x6B944A,0x6B4FA0,raceContactSweep},
     {0x59DD04,0x57A110,drawRaceMap},{0x429644,0x5FF990,botRaceSkill},
     {0x841A7D,0x8522D0,onReceive},{0x842025,0x8522D0,onReceive},
@@ -698,7 +718,7 @@ void install() {
             logLine("Could not install game callbacks"); return;
         }
     }
-    logLine("Race bots 2026.12.13 loaded");
+    logLine("Race bots 2026.12.13.1 loaded");
 }
 }
 
