@@ -28,7 +28,7 @@ static DWORD carPaint(const char* material,float nx,float ny,float nz) {
              strstr(material,"PLASTIC") || strstr(material,"BOTTOM") || strstr(material,"MOLD")) rgb=0x25303a;
     else if (strstr(material,"CARBON")) rgb=0x414e5b;
     float light=.63f+.36f*(std::max)(0.f,.35f*nx+.44f*ny+.82f*nz);
-    return D3DCOLOR_ARGB(215,int((rgb>>16)*light),int(((rgb>>8)&255)*light),int((rgb&255)*light));
+    return D3DCOLOR_XRGB(int((rgb>>16)*light),int(((rgb>>8)&255)*light),int((rgb&255)*light));
 }
 static bool appendExteriorPart(const std::vector<BYTE>& file,const AssetChunk& object,GhostMesh& mesh) {
     AssetChunk child{},plat{},materials{},indices{},vertices{};

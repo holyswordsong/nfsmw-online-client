@@ -100,7 +100,7 @@ void sampleReplay(const View& v) {
     if (*at<int*>(0x925E90)!=6) return;
     auto rs=*at<char**>(RaceStatus);
     auto menu=*at<char**>(0x91CF90);
-    if (!rs || !menu || field<int>(rs,0x1964)!=1 || field<int>(rs,0x1960)!=1) return;
+    if (!menu || !liveGrid(rs) || field<int>(rs,0x1964)!=1) return;
     auto list=*at<void***>(0x92CD7C);
     int count=*at<int*>(0x92CD84);
     for(int i=0;list && i<count && count<=64;++i) {
@@ -111,6 +111,8 @@ void sampleReplay(const View& v) {
         if (!sim) return;
         auto racer=at<char*(__thiscall*)(void*,void*)>(0x5E8B20)(rs,sim);
         if (!racer) return;
+        int slot=field<int>(racer,0x0c);
+        if (slot<0 || slot>=field<int>(rs,0x1958) || racer!=rs+0x18+slot*0x194) return;
         bool running=field<unsigned char>(racer,0x154)!=0, finished=field<unsigned char>(racer,0x21)!=0;
         unsigned track=field<unsigned>(menu,0x18C);
         if (!track) return;
@@ -120,6 +122,7 @@ void sampleReplay(const View& v) {
             unsigned rules=field<unsigned char>(menu,0x190) | (field<unsigned char>(menu,0x191)<<8) |
                            (field<unsigned char>(menu,0x192)<<16);
             sprintf_s(replay.course,"%08X-%08X-%08X",track,field<unsigned>(menu,0x168),rules);
+            logLine("Race %d: course %s, driver %d",v.race,replay.course,slot);
         }
         if (!running && !finished) return;
         float seconds=at<float(__thiscall*)(void*)>(0x5DDEC0)(racer+0x14C);
@@ -136,13 +139,14 @@ void sampleReplay(const View& v) {
             Car car{}; if (!readCar({rb,reinterpret_cast<unsigned char*>(racer)},car)) return;
             ReplayPose sample{ms}; memcpy(sample.pos,car.pos,12); memcpy(sample.q,car.rotation,16);
             frames.push_back(sample);
+            if (frames.size()==1) logLine("Race %d: recording started at %u ms",v.race,ms);
         }
         if (finished && frames.size()>1 && ms>=1000) replay.finishMs=ms;
         return;
     }
 }
 
-struct GhostIdentity { char name[64]; int slot; };
+struct GhostIdentity { char name[64]; int slot; unsigned opacity; };
 int currentGhosts(int race,ReplayPose* result,GhostIdentity* authors=nullptr) {
     Locked lock;
     if (race!=replay.race || !replay.visible) return 0;
@@ -157,6 +161,16 @@ int currentGhosts(int race,ReplayPose* result,GhostIdentity* authors=nullptr) {
         if (authors) { strcpy_s(authors[n].name,replay.best[i].name); authors[n].slot=i; }
         ReplayPose& r=result[n++];
         for(int j=0;j<3;++j) r.pos[j]=a.pos[j]+(b.pos[j]-a.pos[j])*t;
+        if (authors) {
+            float distance=10.f;
+            if (!replay.recording.empty()) {
+                const float* car=replay.recording.back().pos;
+                float d=0;
+                for(int j=0;j<3;++j) d+=(r.pos[j]-car[j])*(r.pos[j]-car[j]);
+                distance=sqrtf(d);
+            }
+            authors[n-1].opacity=unsigned(32+72*(std::min)(1.f,(std::max)(0.f,(distance-2.f)/5.f)));
+        }
         float dot=0,len=0;
         for(int j=0;j<4;++j) dot+=a.q[j]*b.q[j];
         for(int j=0;j<4;++j) {
@@ -181,22 +195,60 @@ static D3DMATRIX ghostWorld(const ReplayPose& pose) {
     m._41=pose.pos[2]; m._42=-pose.pos[0]; m._43=pose.pos[1]; m._44=1;
     return m;
 }
+static void projectGhost(const GhostMesh& mesh,const D3DMATRIX& world,const D3DMATRIX& vp,
+                         const D3DVIEWPORT9& rect,unsigned opacity,std::vector<NameVertex>& out,
+                         std::vector<WORD>& triangles) {
+    D3DMATRIX m{};
+    for (int i=0;i<4;i++) for (int j=0;j<4;j++) for(int k=0;k<4;k++)
+        m.m[i][j]+=world.m[i][k]*vp.m[k][j];
+    out.resize(mesh.vertices.size());
+    triangles.clear();
+    triangles.reserve(mesh.indices.size());
+    for (size_t i=0;i<out.size();++i) {
+        const auto& v=mesh.vertices[i];
+        auto& p=out[i];
+        p={};
+        const float w=v.x*m._14+v.y*m._24+v.z*m._34+m._44;
+        if (!(w>.1f && w<500.f)) continue;
+        const float x=(v.x*m._11+v.y*m._21+v.z*m._31+m._41)/w;
+        const float y=(v.x*m._12+v.y*m._22+v.z*m._32+m._42)/w;
+        const float z=(v.x*m._13+v.y*m._23+v.z*m._33+m._43)/w;
+        if (!(fabsf(x)<8 && fabsf(y)<8 && z>=0 && z<=1)) continue;
+        p={rect.X+(1+x)*rect.Width*.5f-.5f,rect.Y+(1-y)*rect.Height*.5f-.5f,
+           rect.MinZ+z*(rect.MaxZ-rect.MinZ),1.f/w,(v.color&0xffffff)|(opacity<<24)};
+    }
+    for(size_t i=0;i+2<mesh.indices.size();i+=3) {
+        auto t=mesh.indices.data()+i;
+        if(out[t[0]].w && out[t[1]].w && out[t[2]].w)
+            triangles.insert(triangles.end(),t,t+3);
+    }
+}
 static void renderGhosts(IDirect3DDevice9* dev,const D3DMATRIX* matrices,const ReplayPose* poses,
                          const GhostIdentity* authors,int count) {
     static const GhostMesh mesh=loadGhostMesh();
     static GhostName names[3];
-    static std::vector<NameVertex> labels;
+    static std::vector<NameVertex> labels,projected;
+    static std::vector<WORD> indices;
+    static bool logged=false;
+    if(!logged) {
+        logged=true;
+        logLine("Ghost renderer: %u vertices, %u triangles",unsigned(mesh.vertices.size()),unsigned(mesh.indices.size()/3));
+    }
     labels.clear();
     D3DVIEWPORT9 viewport{};
     if (FAILED(dev->GetViewport(&viewport))) return;
     IDirect3DStateBlock9* saved=nullptr;
     if (FAILED(dev->CreateStateBlock(D3DSBT_ALL,&saved))) return;
     if (SUCCEEDED(saved->Capture())) {
-        D3DMATRIX identity{}; identity._11=identity._22=identity._33=identity._44=1;
         dev->SetVertexShader(nullptr); dev->SetPixelShader(nullptr);
-        dev->SetFVF(D3DFVF_XYZ|D3DFVF_DIFFUSE); dev->SetTexture(0,nullptr);
-        dev->SetTransform(D3DTS_WORLD,&identity); dev->SetTransform(D3DTS_VIEW,matrices);
-        dev->SetTransform(D3DTS_PROJECTION,matrices+1);
+        dev->SetStreamSourceFreq(0,1);
+        dev->SetFVF(D3DFVF_XYZRHW|D3DFVF_DIFFUSE); dev->SetTexture(0,nullptr);
+        dev->SetRenderState(D3DRS_CLIPPLANEENABLE,0);
+        dev->SetRenderState(D3DRS_FILLMODE,D3DFILL_SOLID);
+        dev->SetRenderState(D3DRS_SEPARATEALPHABLENDENABLE,FALSE);
+        dev->SetRenderState(D3DRS_MULTISAMPLEMASK,0xffffffff);
+        dev->SetRenderState(D3DRS_DEPTHBIAS,0);
+        dev->SetRenderState(D3DRS_SLOPESCALEDEPTHBIAS,0);
         dev->SetTextureStageState(0,D3DTSS_COLOROP,D3DTOP_SELECTARG1);
         dev->SetTextureStageState(0,D3DTSS_COLORARG1,D3DTA_DIFFUSE);
         dev->SetTextureStageState(0,D3DTSS_ALPHAOP,D3DTOP_SELECTARG1);
@@ -209,16 +261,32 @@ static void renderGhosts(IDirect3DDevice9* dev,const D3DMATRIX* matrices,const R
         dev->SetRenderState(D3DRS_ZWRITEENABLE,TRUE); dev->SetRenderState(D3DRS_ALPHATESTENABLE,FALSE);
         dev->SetRenderState(D3DRS_ALPHABLENDENABLE,TRUE); dev->SetRenderState(D3DRS_BLENDOP,D3DBLENDOP_ADD);
         dev->SetRenderState(D3DRS_SRCBLEND,D3DBLEND_SRCALPHA); dev->SetRenderState(D3DRS_DESTBLEND,D3DBLEND_INVSRCALPHA);
-        dev->SetRenderState(D3DRS_COLORWRITEENABLE,15);
+        dev->SetRenderState(D3DRS_COLORWRITEENABLE,7);
         for(int i=0;i<count;++i) {
-            D3DMATRIX world=ghostWorld(poses[i]); dev->SetTransform(D3DTS_WORLD,&world);
-            if (!mesh.indices.empty())
-                dev->DrawIndexedPrimitiveUP(D3DPT_TRIANGLELIST,0,UINT(mesh.vertices.size()),UINT(mesh.indices.size()/3),
-                    mesh.indices.data(),D3DFMT_INDEX16,mesh.vertices.data(),sizeof(GhostVertex));
+            D3DMATRIX world=ghostWorld(poses[i]);
+            projectGhost(mesh,world,matrices[2],viewport,authors[i].opacity,projected,indices);
+            if (!indices.empty()) {
+                auto draw=[&]() {
+                    return dev->DrawIndexedPrimitiveUP(D3DPT_TRIANGLELIST,0,UINT(projected.size()),UINT(indices.size()/3),
+                        indices.data(),D3DFMT_INDEX16,projected.data(),sizeof(NameVertex));
+                };
+                dev->SetRenderState(D3DRS_COLORWRITEENABLE,0);
+                dev->SetRenderState(D3DRS_ZWRITEENABLE,TRUE);
+                dev->SetRenderState(D3DRS_ZFUNC,D3DCMP_LESSEQUAL);
+                HRESULT hr=draw();
+                dev->SetRenderState(D3DRS_COLORWRITEENABLE,7);
+                dev->SetRenderState(D3DRS_ZWRITEENABLE,FALSE);
+                if(SUCCEEDED(hr)) {
+                    dev->SetRenderState(D3DRS_ZFUNC,D3DCMP_EQUAL);
+                    hr=draw();
+                }
+                static HRESULT last=D3D_OK;
+                if (hr!=last) { logLine("Ghost draw: %08x",unsigned(hr)); last=hr; }
+            }
             addGhostName(labels,names[authors[i].slot],authors[i].name,world,matrices[2],viewport);
         }
         if (!labels.empty()) {
-            dev->SetFVF(D3DFVF_XYZRHW|D3DFVF_DIFFUSE);
+            dev->SetRenderState(D3DRS_ZFUNC,D3DCMP_LESSEQUAL);
             dev->SetRenderState(D3DRS_ZWRITEENABLE,FALSE);
             dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST,UINT(labels.size()/3),labels.data(),sizeof(NameVertex));
         }
@@ -231,6 +299,12 @@ void drawReplayCars(IDirect3DDevice9* dev,int race) {
     ReplayPose poses[3]; GhostIdentity authors[3]{};
     int count=currentGhosts(race,poses,authors);
     auto matrices=*at<D3DMATRIX**>(0x919650);
-    if (count && matrices && *at<unsigned char*>(0x919658))
-        renderGhosts(dev,matrices,poses,authors,count);
+    if (!count || !matrices || !*at<unsigned char*>(0x919658) || dev!=*at<IDirect3DDevice9**>(0x982BDC)
+        || dev->TestCooperativeLevel()!=D3D_OK) return;
+    static int lastRace;
+    if (race!=lastRace) {
+        lastRace=race;
+        logLine("Race %d: first ghost frame, %d visible",race,count);
+    }
+    renderGhosts(dev,matrices,poses,authors,count);
 }

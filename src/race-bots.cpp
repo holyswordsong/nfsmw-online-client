@@ -265,6 +265,11 @@ int __cdecl onLobbyTick(void* lobby) {
 
 int gridRace=0, firstSlot=-1;
 void* gridDriver=nullptr;
+bool liveGrid(void* rs) {
+    if (!rs || *at<int*>(0x925E90)!=6 || field<int>(rs,0x1960)!=1) return false;
+    int n=field<int>(rs,0x1958);
+    return n>=1 && n<=GridLimit && *at<void**>(0x92FEB4) && *at<int*>(0x92FEBC)>0;
+}
 int activeBots() {
     View v=view();
     return v.race && v.capable && v.bots>0 && v.humans>0 && v.humans+v.bots<=GridLimit ? v.bots : 0;
@@ -285,10 +290,9 @@ int __fastcall gridCount(void* params,void*) {
     gridRace=0; firstSlot=-1; gridDriver=nullptr;
     if (!v.race || !activeBots()) return at<Count>(0x5FACD0)(params);
     void* rs=*at<void**>(RaceStatus);
+    if(!rs) return at<Count>(0x5FACD0)(params);
     int existing=field<int>(rs,0x1958);
-    if(existing<0 || existing>16) return at<Count>(0x5FACD0)(params);
-
-    if (existing+v.bots>16) return existing-1;
+    if(existing<1 || existing>GridLimit-v.bots) return at<Count>(0x5FACD0)(params);
     unsigned key=at<unsigned(__cdecl*)(const char*)>(0x4549B0)("character_smart");
     gridDriver=at<void*(__cdecl*)(unsigned)>(0x5E1880)(key);
     if (!gridDriver) {logLine("Race %d: AI driver unavailable",v.race);return existing-1;}
@@ -305,30 +309,41 @@ template<typename T> T method(void* obj,int slot) {
     return reinterpret_cast<T>((*static_cast<void***>(obj))[slot]);
 }
 using GetObject=void*(__thiscall*)(void*);
-using GetVector=const float*(__thiscall*)(void*);
 using SetVector=void(__thiscall*)(void*,const float*);
+const float* physicsState(void* rb) {
+    if (!rb) return nullptr;
+    auto vt=field<const uintptr_t*>(rb,0);
+    if (!vt) return nullptr;
+    size_t off;
+    if (vt[8]==0x671180 && vt[9]==0x671190 && vt[17]==0x671320) off=0x30;
+    else if (vt[8]==0x6B6360 && vt[9]==0x6B6370 && vt[17]==0x6B64E0) off=0x18;
+    else return nullptr;
+    auto slot=field<const float**>(rb,off);
+    return slot?*slot:nullptr;
+}
 void __fastcall drawRaceMap(void* map,void*) {
     at<void(__thiscall*)(void*)>(0x57A110)(map);
     View v=view();
     if (!v.race || gridRace!=v.race || firstSlot<0 || v.bots<=0) return;
 
     void* rs=*at<void**>(RaceStatus);
-    if (!rs) return;
+    if (!map || !liveGrid(rs) || field<int>(rs,0x1958)<firstSlot+v.bots) return;
     constexpr uintptr_t ai=0x92CD18+3*0x60;
     auto list=*at<void***>(ai+4); int count=*at<int*>(ai+12);
     for (int i=0;list && i<count && count<=64;++i) {
         void* car=list[i];
         if (!car || field<uintptr_t>(car,0)!=0x8AA828 || !method<bool(__thiscall*)(void*)>(car,34)(car)) continue;
         void* sim=method<GetObject>(car,1)(car);
-        if (!sim) continue;
+        if (!sim || !field<void*>(sim,4)) continue;
         void* racer=at<void*(__thiscall*)(void*,void*)>(0x5E8B20)(rs,sim);
         if (!racer) continue;
         int bot=field<int>(racer,0x0c)-firstSlot;
-        if (bot<0 || bot>=v.bots) continue;
+        if (bot<0 || bot>=v.bots || racer!=static_cast<char*>(rs)+0x18+(firstSlot+bot)*0x194) continue;
         void* icon=field<void*>(map,0xF0+(5+bot)*4);
         if (!icon) continue;
-        float pos[2],dir[2];
+        float pos[2]{},dir[2]{};
         at<void(__cdecl*)(float*,float*,void*)>(0x579840)(pos,dir,sim);
+        if (!isfinite(pos[0]) || !isfinite(pos[1]) || !isfinite(dir[0]) || !isfinite(dir[1])) continue;
         at<void(__thiscall*)(void*,float*,float*,void*,bool)>(0x5675D0)(map,pos,dir,icon,true);
     }
 }
@@ -343,9 +358,10 @@ bool __fastcall botRaceSkill(void* rs,void*,void* racer,void* ai,float* skill,fl
 }
 struct BotBody {void* body; unsigned char* racer;};
 bool bodies(const View& v,BotBody* ordered) {
-    if (!v.race || gridRace!=v.race || firstSlot<0 || v.bots<1 || v.bots>MaxBots) return false;
+    if (!v.race || gridRace!=v.race || firstSlot<1 || v.bots<1 || v.bots>MaxBots ||
+        firstSlot>GridLimit-v.bots) return false;
     auto rs=*at<unsigned char**>(RaceStatus);
-    if (!rs || field<int>(rs,0x1960)!=1 || field<int>(rs,0x1958)<firstSlot+v.bots) return false;
+    if (!liveGrid(rs) || field<int>(rs,0x1958)<firstSlot+v.bots) return false;
 
     const uintptr_t bucket=0x92CD18 + 3*0x60;
     auto list=*at<void***>(bucket+4); int count=*at<int*>(bucket+12);
@@ -361,9 +377,7 @@ bool bodies(const View& v,BotBody* ordered) {
         if(slot<firstSlot || slot>=firstSlot+v.bots || racer!=rs+0x18+slot*0x194) continue;
         void* obj=field<void*>(vehicle,4); if (!obj) continue;
         auto rb=at<void*(__thiscall*)(void*,unsigned)>(0x5D59F0)(obj,0x4039F0);
-        if (!rb) continue;
-        uintptr_t vt=field<uintptr_t>(rb,0);
-        if (vt!=0x8AC880 && vt!=0x8AC548 && vt!=0x8AD178) continue;
+        if (!physicsState(rb)) continue;
         ordered[slot-firstSlot]={rb,racer};
     }
     for (int i=0;i<v.bots;++i) if (!ordered[i].body) return false;
@@ -375,8 +389,9 @@ thread_local const ReadyBots* loadingBots=nullptr;
 bool __fastcall waitingForRacerResources(void* rs,void*) {
     using Check=bool(__thiscall*)(void*);
     auto check=at<Check>(0x5E95F0);
-    if (!confirmedSolo() || rs!=*at<void**>(RaceStatus)) return check(rs);
     View v=view();
+    if (!v.race || !v.bots || gridRace!=v.race || rs!=*at<void**>(RaceStatus) ||
+        (v.humans==1 && !confirmedSolo())) return check(rs);
     BotBody cars[MaxBots]{};
     if (!bodies(v,cars)) return check(rs);
     ReadyBots ready{};
@@ -387,7 +402,7 @@ bool __fastcall waitingForRacerResources(void* rs,void*) {
     loadingBots=previous;
     static int reportedRace;
     if (!waiting && reportedRace!=v.race) {
-        logLine("Race %d: solo grid passed racer resource check (%d physical bots)",v.race,ready.count);
+        logLine("Race %d: grid ready (%d human, %d AI)",v.race,v.humans,ready.count);
         reportedRace=v.race;
     }
     return waiting;
@@ -420,7 +435,7 @@ void __cdecl raceContact(void* a,void* b,uintptr_t context) {
 BodyPair __cdecl raceContactSweep(unsigned axis,BodyPair contact,uintptr_t argument) {
     auto sweep=at<BodyPair(__cdecl*)(unsigned,BodyPair,uintptr_t)>(0x6B4FA0);
     auto rs=*at<unsigned char**>(RaceStatus);
-    if (!rs || *at<int*>(0x925E90)!=6 || !view().race)
+    if (!liveGrid(rs) || !view().race)
         return sweep(axis,contact,argument);
     const int count=field<int>(rs,0x1958);
     if (count<2 || count>GridLimit) return sweep(axis,contact,argument);
@@ -448,17 +463,19 @@ bool valid(const Car& c) {
     return q>.5 && q<1.5 && c.finished<=1;
 }
 bool readCar(const BotBody& b,Car& c) {
-    auto pos=method<GetVector>(b.body,8)(b.body);
-    auto vel=method<GetVector>(b.body,9)(b.body);
-    auto quat=method<GetVector>(b.body,17)(b.body);
-    if (!pos || !vel || !quat) return false;
-    memcpy(c.pos,pos,12); memcpy(c.velocity,vel,12); memcpy(c.rotation,quat,16);
+    auto state=physicsState(b.body);
+    if (!state) return false;
+    memcpy(c.pos,state+4,12); memcpy(c.velocity,state+8,12); memcpy(c.rotation,state,16);
     c.lap=static_cast<uint16_t>(field<int>(b.racer,0x28));
     c.checkpoint=static_cast<uint16_t>(field<int>(b.racer,0x2C));
     c.finished=field<unsigned char>(b.racer,0x21)?1:0;
     return valid(c);
 }
 void applyCar(const BotBody& b,const Car& c) {
+    auto vt=field<const uintptr_t*>(b.body,0);
+    if (!physicsState(b.body) ||
+        !((vt[23]==0x696FB0 && vt[24]==0x696FD0 && vt[29]==0x696E00) ||
+          (vt[23]==0x6B6400 && vt[24]==0x6B6420 && vt[29]==0x69A0C0))) return;
     __declspec(align(16)) float q[4],p[4]{},v[4]{};
     memcpy(q,c.rotation,16);memcpy(p,c.pos,12);memcpy(v,c.velocity,12);
     method<SetVector>(b.body,29)(b.body,q);
@@ -471,7 +488,7 @@ void syncRace(const View& v) {
     static DWORD sampledAt;
     static unsigned seq,applied;
     if(lastRace!=v.race) {lastRace=v.race; sampledAt=0; seq=applied=0;}
-    if (!v.race || !v.bots || *at<int*>(0x925E90)!=6) return;
+    if (!v.race || !v.bots || v.humans<2 || *at<int*>(0x925E90)!=6) return;
     DWORD now=GetTickCount();
     if (v.host && now-sampledAt<70) return;
     Frame f{};
@@ -681,7 +698,7 @@ void install() {
             logLine("Could not install game callbacks"); return;
         }
     }
-    logLine("Race bots loaded (map, race pace, BMW ghosts with names)");
+    logLine("Race bots 2026.12.13 loaded");
 }
 }
 
