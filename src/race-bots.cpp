@@ -97,12 +97,12 @@ int number(const char* body,const char* key,int fallback=0) {
     }
     return v;
 }
-#include "race-relay.inl"
-void clearRoutes() { setRoutes({}); }
 int sendPacket(void* transport,unsigned command,const char* text) {
     using Send=int(__cdecl*)(void*,unsigned,unsigned,const char*,int);
     return at<Send>(0x8521B0)(transport,command,0,text,-1);
 }
+#include "race-relay.inl"
+void clearRoutes() { setRoutes({}); }
 void replayResponse(unsigned,unsigned,const char*);
 void replayNetwork(void*);
 bool inRoster(const char* body,int humans) {
@@ -118,10 +118,11 @@ void received(void* transport,unsigned cmd,unsigned status,const char* body) {
     if (cmd==Tag('p','e','r','s') && status==0) {
         clearGame(); room={}; room.transport=transport;
         if (value(body,"PERS",room.persona,sizeof(room.persona)))
-            sendPacket(transport,Tag('b','c','a','p'),"VERSION=1\tRELAY=1");
+            sendPacket(transport,Tag('b','c','a','p'),"VERSION=1\tRELAY=1\tRTCP=1");
         return;
     }
     if (room.transport!=transport || !room.persona[0]) return;
+    if (cmd==Tag('+','r','l','y') && !status) { queueLobbyRace(body); return; }
     if (cmd==Tag('b','c','a','p')) { room.capable=!status && number(body,"VERSION")==1; room.ghosts=room.capable && number(body,"GHOST")==1; return; }
     if ((cmd>>16)==0x6768) { replayResponse(cmd,status,body); return; }
     if (cmd==Tag('g','s','t','a') && status) {room.pending=false; return;}
@@ -227,7 +228,12 @@ bool focused() {
 int __cdecl onLobbyTick(void* lobby) {
     int result=at<int(__cdecl*)(void*)>(0x845020)(lobby);
     void* transport=field<void*>(lobby,0);
+    AcquireSRWLockShared(&routeLock);
+    bool pendingRace=raceIn[0].count!=0;
+    ReleaseSRWLockShared(&routeLock);
+    if(pendingRace && *at<void**>(0x9C3CFC)) at<int(__cdecl*)()>(0x850CE0)();
     Locked guard;
+    if(room.transport==transport && room.game) flushLobbyRace(transport,room.game);
     static unsigned keys;
     if (room.ghosts && room.transport==transport) replayNetwork(transport);
     unsigned held=0;
@@ -731,7 +737,7 @@ void install() {
             logLine("Could not install game callbacks"); return;
         }
     }
-    logLine("Race bots 2026.12.14 loaded");
+    logLine("Race bots 2026.12.14.1 loaded");
 }
 }
 
