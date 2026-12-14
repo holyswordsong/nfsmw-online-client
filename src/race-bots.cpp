@@ -65,7 +65,9 @@ View view() {
     Locked lock;
     return {room.game, room.race,room.bots,room.humans,room.host,room.capable};
 }
+void clearRoutes();
 void clearGame() {
+    clearRoutes();
     room.game=room.humans=room.capacity=room.bots=room.race=0;
     room.pending=room.started=room.host=room.soloAtStart=false;
     outgoing={}; incoming={}; lastSent=0;
@@ -95,6 +97,8 @@ int number(const char* body,const char* key,int fallback=0) {
     }
     return v;
 }
+#include "race-relay.inl"
+void clearRoutes() { setRoutes({}); }
 int sendPacket(void* transport,unsigned command,const char* text) {
     using Send=int(__cdecl*)(void*,unsigned,unsigned,const char*,int);
     return at<Send>(0x8521B0)(transport,command,0,text,-1);
@@ -114,7 +118,7 @@ void received(void* transport,unsigned cmd,unsigned status,const char* body) {
     if (cmd==Tag('p','e','r','s') && status==0) {
         clearGame(); room={}; room.transport=transport;
         if (value(body,"PERS",room.persona,sizeof(room.persona)))
-            sendPacket(transport,Tag('b','c','a','p'),"VERSION=1");
+            sendPacket(transport,Tag('b','c','a','p'),"VERSION=1\tRELAY=1");
         return;
     }
     if (room.transport!=transport || !room.persona[0]) return;
@@ -127,7 +131,7 @@ void received(void* transport,unsigned cmd,unsigned status,const char* body) {
         if (value(body,"N",name,sizeof(name)) && !_stricmp(name,room.persona) && !number(body,"G")) clearGame();
         return;
     }
-    if (cmd==Tag('+','m','g','m') || cmd==Tag('+','s','e','s')) {
+    if (cmd==Tag('+','m','g','m') || cmd==Tag('+','s','e','s') || cmd==Tag('g','j','o','i')) {
         const int id=number(body,"IDENT"), humans=number(body,"COUNT");
         char host[64];
         if (!id || humans<1 || humans>GridLimit || !value(body,"HOST",host,sizeof(host)) || !inRoster(body,humans)) {
@@ -135,6 +139,7 @@ void received(void* transport,unsigned cmd,unsigned status,const char* body) {
             return;
         }
         if (room.game!=id) clearGame();
+        readRoutes(body,id,humans);
         room.game=id; room.humans=humans; room.host=!_stricmp(host,room.persona);
         room.capacity=number(body,"MAXSIZE",GridLimit);
         if(room.capacity>GridLimit) room.capacity=GridLimit;
@@ -586,7 +591,11 @@ void __cdecl drawRoom(int phase) {
                     if(replay.opened)
                         sprintf_s(title,"%s   GHOSTS %d/%d",mode,replay.index,replay.count);
                     else sprintf_s(title,"%s   GHOSTS PENDING",mode);
-                } else sprintf_s(title,"BOTS %d%s",v.bots,controls);
+                } else {
+                    char status[32]{};
+                    relayStatus(status,sizeof(status));
+                    sprintf_s(title,"BOTS %d%s%s",v.bots,status,controls);
+                }
                 bool soloStart=!notice && v.host && v.humans==1 && v.bots;
                 const float x=vp.X+12.f, y=vp.Y+12.f;
                 size_t n=0;
@@ -666,6 +675,10 @@ void __cdecl frameTick(int elapsed) {
 
 struct GameCall {uintptr_t site,expected; const void* callback;};
 const GameCall calls[]={
+    {0x84FD4F,0x84B110,sendRace<0>},{0x8501F7,0x84B110,sendRace<0>},
+    {0x85095F,0x84B110,sendRace<0>},{0x850660,0x84B1E0,receiveRace<0>},
+    {0x84ED1C,0x84B110,sendRace<1>},{0x84ED85,0x84B110,sendRace<1>},
+    {0x84F14C,0x84B1E0,receiveRace<1>},
     {0x6DF1E1,0x6CFCE0,drawWorldGhosts},{0x6E75A7,0x6E6E40,drawRoom},
     {0x6B944A,0x6B4FA0,raceContactSweep},
     {0x59DD04,0x57A110,drawRaceMap},{0x429644,0x5FF990,botRaceSkill},
@@ -718,7 +731,7 @@ void install() {
             logLine("Could not install game callbacks"); return;
         }
     }
-    logLine("Race bots 2026.12.13.1 loaded");
+    logLine("Race bots 2026.12.14 loaded");
 }
 }
 
