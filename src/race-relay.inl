@@ -7,6 +7,7 @@ struct RaceRoutes {
     RaceAddress server;
     BYTE key[16];
     unsigned peers[GridLimit];
+    unsigned local;
     int count,game,tcp;
 };
 constexpr int RelayHeader=27, MaxRaceData=544;
@@ -31,10 +32,12 @@ static RaceRoutes routes{};
 static unsigned receivedPeers;
 static DWORD lastHello[2]{};
 static void* lastSocket[2]{};
+#include "race-direct.inl"
 static void setRoutes(const RaceRoutes& next) {
     AcquireSRWLockExclusive(&routeLock);
     bool changed=memcmp(&routes,&next,sizeof(routes))!=0;
     if(changed) {
+        closeDirect();
         routes=next;
         receivedPeers=0;
         raceOut.count=raceIn[0].count=raceIn[1].count=0;
@@ -48,8 +51,17 @@ static void relayStatus(char* out,size_t size) {
     AcquireSRWLockShared(&routeLock);
     int total=routes.count,active=0,tcp=routes.tcp;
     for(int i=0;i<total;++i) active+=(receivedPeers>>i)&1;
+    int direct=0;
+    DWORD now=GetTickCount(),delay=0;
+    for(int i=0;i<total;++i) {
+        if(directReady(i,now)) {
+            ++direct;
+            delay=(std::max)(delay,links[i].rtt);
+        }
+    }
     ReleaseSRWLockShared(&routeLock);
-    if(total) sprintf_s(out,size,"   RELAY %d/%d%s",active,total,tcp?" TCP":"");
+    if(direct) sprintf_s(out,size,"   UDP %d/%d %lu MS%s",direct,total,delay,direct<total?" + TCP":"");
+    else if(total) sprintf_s(out,size,"   RELAY %d/%d%s",active,total,tcp?" TCP":"");
 }
 static bool readUdpRoute(const char* body,RaceRoutes& next) {
     char host[32],key[40];
@@ -74,6 +86,8 @@ static void readRoutes(const char* body,int game,int count) {
     RaceRoutes next{};
     next.game=game;
     next.tcp=number(body,"RTCP")==1;
+    if(next.tcp && number(body,"DUID") && directEnabled() && readUdpRoute(body,next))
+        next.local=number(body,"DUID");
     if(!next.tcp && !readUdpRoute(body,next)) {
         setRoutes({});
         return;
@@ -94,6 +108,10 @@ static void queueLobbyRace(const char* body) {
     msg.uid=number(body,"SRC");
     msg.channel=number(body,"CH",-1);
     int port=number(body,"PORT"),game=number(body,"IDENT");
+    if(msg.uid && msg.channel==-1) {
+        readDirect(body,game,msg.uid);
+        return;
+    }
     if(!msg.uid || msg.channel<0 || msg.channel>1 || port<1 || port>65535) return;
     msg.port=_byteswap_ushort(uint16_t(port));
     DWORD size=sizeof(msg.data);
@@ -154,7 +172,7 @@ int __cdecl sendRace(void* socket,const void* data,int size,int flags,const Race
             memcpy(msg.data,data,size);
             AcquireSRWLockExclusive(&routeLock);
             bool current=!memcmp(&routes,&r,sizeof(r));
-            if(current) raceOut.push(msg);
+            if(current && !sendDirect(i,msg)) raceOut.push(msg);
             ReleaseSRWLockExclusive(&routeLock);
             return current?size:0;
         }

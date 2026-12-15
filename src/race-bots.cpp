@@ -1,5 +1,9 @@
 #define WIN32_LEAN_AND_MEAN
+#include <winsock2.h>
 #include <windows.h>
+#include <bcrypt.h>
+#pragma comment(lib,"ws2_32.lib")
+#pragma comment(lib,"bcrypt.lib")
 #include <wincrypt.h>
 #include <d3d9.h>
 #include <limits.h>
@@ -118,7 +122,8 @@ void received(void* transport,unsigned cmd,unsigned status,const char* body) {
     if (cmd==Tag('p','e','r','s') && status==0) {
         clearGame(); room={}; room.transport=transport;
         if (value(body,"PERS",room.persona,sizeof(room.persona)))
-            sendPacket(transport,Tag('b','c','a','p'),"VERSION=1\tRELAY=1\tRTCP=1");
+            sendPacket(transport,Tag('b','c','a','p'),directEnabled() ?
+                "VERSION=1\tRELAY=1\tRTCP=1\tDIRECT=1" : "VERSION=1\tRELAY=1\tRTCP=1");
         return;
     }
     if (room.transport!=transport || !room.persona[0]) return;
@@ -228,6 +233,7 @@ bool focused() {
 int __cdecl onLobbyTick(void* lobby) {
     int result=at<int(__cdecl*)(void*)>(0x845020)(lobby);
     void* transport=field<void*>(lobby,0);
+    pollDirect();
     AcquireSRWLockShared(&routeLock);
     bool pendingRace=raceIn[0].count!=0;
     ReleaseSRWLockShared(&routeLock);
@@ -527,6 +533,10 @@ struct Glyph {char c; unsigned char row[7];};
 constexpr Glyph glyphs[]={
  {'0',{14,17,19,21,25,17,14}}, {'1',{4,12,4,4,4,4,14}},
  {'2',{14,17,1,2,4,8,31}}, {'3',{30,1,1,14,1,1,30}},
+ {'4',{2,6,10,18,31,2,2}}, {'5',{31,16,16,30,1,1,30}},
+ {'6',{14,16,16,30,17,17,14}}, {'7',{31,1,2,4,8,8,8}},
+ {'8',{14,17,17,14,17,17,14}}, {'9',{14,17,17,15,1,1,14}},
+ {'M',{17,27,21,21,17,17,17}},
  {'A',{14,17,17,31,17,17,17}}, {'B',{30,17,17,30,17,17,30}},
  {'C',{14,17,16,16,16,17,14}}, {'D',{30,17,17,17,17,17,30}},
  {'E',{31,16,16,30,16,16,31}}, {'G',{14,17,16,23,17,17,15}},
@@ -589,7 +599,7 @@ void __cdecl drawRoom(int phase) {
         if(SUCCEEDED(dev->GetViewport(&vp)) && SUCCEEDED(dev->CreateStateBlock(D3DSBT_ALL,&saved))) {
             if(SUCCEEDED(saved->Capture())) {
                 const float scale=vp.Width>=960?2.f:1.f;
-                char title[80];
+                char title[96];
                 const char* controls=v.host?"   CTRL+PGUP / PGDN":"";
                 if (notice) {
                     Locked guard;
@@ -597,8 +607,11 @@ void __cdecl drawRoom(int phase) {
                     if(replay.opened)
                         sprintf_s(title,"%s   GHOSTS %d/%d",mode,replay.index,replay.count);
                     else sprintf_s(title,"%s   GHOSTS PENDING",mode);
+                    char status[40]{};
+                    relayStatus(status,sizeof(status));
+                    strcat_s(title,status);
                 } else {
-                    char status[32]{};
+                    char status[40]{};
                     relayStatus(status,sizeof(status));
                     sprintf_s(title,"BOTS %d%s%s",v.bots,status,controls);
                 }
@@ -737,7 +750,7 @@ void install() {
             logLine("Could not install game callbacks"); return;
         }
     }
-    logLine("Race bots 2026.12.14.1 loaded");
+    logLine("Race bots 2026.12.15 loaded");
 }
 }
 

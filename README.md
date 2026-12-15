@@ -5,6 +5,10 @@ Client plugins for Need for Speed: Most Wanted (2005), Windows PC patch 1.3.
 - **nfsmw-online.asi** connects the original Online menu to the community server configured in [nfsmw-online.ini](nfsmw-online.ini).
 - **nfsmw-race-bots.asi** adds online race bots, record ghosts and non-contact racing.
 
+## Racing across networks
+
+The client uses the lobby relay for the initial connection and checks direct UDP separately for each pair of drivers. Direct UDP is enabled by default and shares your public IP address and UDP port with participating drivers in the room. To disable it, set `DirectUDP=0` under `[Server]` in `scripts/nfsmw-online.ini`. If the direct link stops responding, the client switches back to the TCP relay automatically.
+
 ## Build
 
 Open an **x86 Native Tools Command Prompt for Visual Studio** with MSVC and the Windows SDK installed. Run the following command from the repository directory.
