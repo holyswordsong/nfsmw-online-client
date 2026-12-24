@@ -8,6 +8,8 @@ struct ReplayState {
     int race, ack, count, index, finishMs;
     unsigned uploadCommand, lastUpload, lastDownload, clock;
     bool opened, requested, finished, uploadFailed, downloadFailed, visible;
+    float player[3];
+    bool playerKnown;
     char course[32];
     std::vector<ReplayPose> recording;
     Playback best[3];
@@ -130,14 +132,19 @@ void sampleReplay(const View& v) {
         if (!isfinite(seconds) || seconds<0 || seconds>3600) return;
         unsigned ms=unsigned(seconds*1000+.5f);
         replay.clock=ms; replay.visible=running && !finished;
+        replay.playerKnown=false;
         auto& frames=replay.recording;
-        if (replay.uploadFailed || frames.size()>=ReplayLimit) return;
-        if (!frames.empty() && !finished && ms<frames.back().ms+200) return;
+        bool due=!replay.uploadFailed && frames.size()<ReplayLimit &&
+                 (frames.empty() || finished || ms>=frames.back().ms+200);
+        if (!due && !replay.count) return;
+        void* obj=field<void*>(vehicle,4);
+        auto rb=obj?at<void*(__thiscall*)(void*,unsigned)>(0x5D59F0)(obj,0x4039F0):nullptr;
+        if (!rb) return;
+        Car car{}; if (!readCar({rb,reinterpret_cast<unsigned char*>(racer)},car)) return;
+        memcpy(replay.player,car.pos,sizeof(replay.player));
+        replay.playerKnown=true;
+        if (!due) return;
         if (frames.empty() || ms>frames.back().ms) {
-            void* obj=field<void*>(vehicle,4);
-            auto rb=obj?at<void*(__thiscall*)(void*,unsigned)>(0x5D59F0)(obj,0x4039F0):nullptr;
-            if (!rb) return;
-            Car car{}; if (!readCar({rb,reinterpret_cast<unsigned char*>(racer)},car)) return;
             ReplayPose sample{ms}; memcpy(sample.pos,car.pos,12); memcpy(sample.q,car.rotation,16);
             frames.push_back(sample);
             if (frames.size()==1) logLine("Race %d: recording started at %u ms",v.race,ms);
@@ -148,6 +155,31 @@ void sampleReplay(const View& v) {
 }
 
 struct GhostIdentity { char name[64]; int slot; unsigned opacity; };
+static bool continuousSegment(const ReplayPose& a,const ReplayPose& b) {
+    const unsigned dt=b.ms-a.ms;
+    if (!dt || dt>500) return false;
+    float d=0;
+    for (int j=0;j<3;++j) {
+        float delta=b.pos[j]-a.pos[j];
+        d+=delta*delta;
+    }
+    float limit=2.f+.16f*dt;
+    return d<=limit*limit;
+}
+static float ghostSlope(float left,float right) {
+    return left*right>0 ? 2.f*left*right/(left+right) : 0.f;
+}
+static void ghostPosition(const ReplayPose* prev,const ReplayPose& a,const ReplayPose& b,
+                          const ReplayPose* next,float t,float* pos) {
+    const float dt=float(b.ms-a.ms);
+    for(int j=0;j<3;++j) {
+        const float delta=b.pos[j]-a.pos[j];
+        float start=delta,end=delta;
+        if(prev) start=ghostSlope((a.pos[j]-prev->pos[j])*dt/(a.ms-prev->ms),delta);
+        if(next) end=ghostSlope(delta,(next->pos[j]-b.pos[j])*dt/(next->ms-b.ms));
+        pos[j]=a.pos[j]+t*(delta+(1-t)*((1-t)*(start-delta)+t*(delta-end)));
+    }
+}
 int currentGhosts(int race,ReplayPose* result,GhostIdentity* authors=nullptr) {
     Locked lock;
     if (race!=replay.race || !replay.visible) return 0;
@@ -158,14 +190,18 @@ int currentGhosts(int race,ReplayPose* result,GhostIdentity* authors=nullptr) {
         auto hi=std::lower_bound(poses.begin()+1,poses.end(),replay.clock,
                             [](const ReplayPose& a,unsigned t){return a.ms<t;});
         const ReplayPose& a=hi[-1]; const ReplayPose& b=*hi;
+        if (!continuousSegment(a,b) && replay.clock!=a.ms && replay.clock!=b.ms) continue;
         float t=float(replay.clock-a.ms)/(b.ms-a.ms);
         if (authors) { strcpy_s(authors[n].name,replay.best[i].name); authors[n].slot=i; }
         ReplayPose& r=result[n++];
-        for(int j=0;j<3;++j) r.pos[j]=a.pos[j]+(b.pos[j]-a.pos[j])*t;
+        r.ms=replay.clock;
+        const auto* prev=hi>poses.begin()+1 && continuousSegment(hi[-2],a)?&hi[-2]:nullptr;
+        const auto* next=hi+1!=poses.end() && continuousSegment(b,hi[1])?&hi[1]:nullptr;
+        ghostPosition(prev,a,b,next,t,r.pos);
         if (authors) {
             float distance=10.f;
-            if (!replay.recording.empty()) {
-                const float* car=replay.recording.back().pos;
+            if (replay.playerKnown) {
+                const float* car=replay.player;
                 float d=0;
                 for(int j=0;j<3;++j) d+=(r.pos[j]-car[j])*(r.pos[j]-car[j]);
                 distance=sqrtf(d);

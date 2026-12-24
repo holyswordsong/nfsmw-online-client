@@ -128,7 +128,12 @@ void received(void* transport,unsigned cmd,unsigned status,const char* body) {
     }
     if (room.transport!=transport || !room.persona[0]) return;
     if (cmd==Tag('+','r','l','y') && !status) { queueLobbyRace(body); return; }
-    if (cmd==Tag('b','c','a','p')) { room.capable=!status && number(body,"VERSION")==1; room.ghosts=room.capable && number(body,"GHOST")==1; return; }
+    if (cmd==Tag('b','c','a','p')) {
+        room.capable=!status && number(body,"VERSION")==1;
+        room.ghosts=room.capable && number(body,"GHOST")==1;
+        if (room.capable) configureLobbyTcp(transport);
+        return;
+    }
     if ((cmd>>16)==0x6768) { replayResponse(cmd,status,body); return; }
     if (cmd==Tag('g','s','t','a') && status) {room.pending=false; return;}
     if (status) return;
@@ -540,6 +545,7 @@ constexpr Glyph glyphs[]={
  {'A',{14,17,17,31,17,17,17}}, {'B',{30,17,17,30,17,17,30}},
  {'C',{14,17,16,16,16,17,14}}, {'D',{30,17,17,17,17,17,30}},
  {'E',{31,16,16,30,16,16,31}}, {'G',{14,17,16,23,17,17,15}},
+ {'F',{31,16,16,30,16,16,16}},
  {'I',{14,4,4,4,4,4,14}}, {'H',{17,17,17,31,17,17,17}}, {'V',{17,17,17,17,17,10,4}},
  {'W',{17,17,17,21,21,21,10}}, {'Y',{17,17,10,4,4,4,4}},
  {'L',{16,16,16,16,16,16,31}}, {'N',{17,25,25,21,19,19,17}},
@@ -565,10 +571,10 @@ void label(size_t& n,float x,float y,float scale,const char* text) {
         }
     }
 }
-bool ghostOverlay=false, ghostDrawn=false;
+bool ghostOverlay=false, ghostDrawn=false, ghostsHidden=false;
 void __cdecl drawWorldGhosts() {
     at<void(__cdecl*)()>(0x6CFCE0)();
-    if (ghostOverlay || *at<int*>(0x925E90)!=6) return;
+    if (ghostsHidden || ghostOverlay || *at<int*>(0x925E90)!=6) return;
     View v=view();
     if (v.race) ghostDrawn=drawReplayCars(*at<IDirect3DDevice9**>(0x982BDC),v.race,false);
 }
@@ -583,12 +589,14 @@ void __cdecl drawRoom(int phase) {
     static DWORD changedAt;
     static int changedRace;
     if (v.race && *at<int*>(0x925E90)==6) {
-        if (!world) drawReplayCars(dev,v.race,true);
+        if (!world && !ghostsHidden) drawReplayCars(dev,v.race,true);
         bool pressed=focused() && GetAsyncKeyState(VK_F8)<0;
         if (pressed && !held) {
-            ghostOverlay=!ghostOverlay;
+            if (GetAsyncKeyState(VK_CONTROL)<0) ghostsHidden=!ghostsHidden;
+            else if (ghostsHidden) ghostsHidden=false;
+            else ghostOverlay=!ghostOverlay;
             changedAt=GetTickCount(); changedRace=v.race;
-            logLine("Race %d: ghost overlay=%d",v.race,ghostOverlay);
+            logLine("Race %d: ghost overlay=%d hidden=%d",v.race,ghostOverlay,ghostsHidden);
         }
         held=pressed;
     } else held=false;
@@ -604,7 +612,8 @@ void __cdecl drawRoom(int phase) {
                 if (notice) {
                     Locked guard;
                     const char* mode=ghostOverlay?"OVERLAY":"WORLD";
-                    if(replay.opened)
+                    if(ghostsHidden) strcpy_s(title,"GHOSTS OFF");
+                    else if(replay.opened)
                         sprintf_s(title,"%s   GHOSTS %d/%d",mode,replay.index,replay.count);
                     else sprintf_s(title,"%s   GHOSTS PENDING",mode);
                     char status[40]{};
@@ -750,7 +759,7 @@ void install() {
             logLine("Could not install game callbacks"); return;
         }
     }
-    logLine("Race bots 2026.12.15 loaded");
+    logLine("Race bots 2026.12.24 loaded");
 }
 }
 

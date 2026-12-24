@@ -3,6 +3,16 @@ struct RaceAddress {
     BYTE ip[4],extra[8];
 };
 static_assert(sizeof(RaceAddress)==16);
+static void configureLobbyTcp(void* transport) {
+    void* stream=transport?field<void*>(transport,0):nullptr;
+    void* socket=stream?field<void*>(stream,0):nullptr;
+    if (!socket || field<int>(socket,8)!=AF_INET || field<int>(socket,12)!=SOCK_STREAM) return;
+    SOCKET handle=field<SOCKET>(socket,0x18);
+    BOOL enabled=TRUE;
+    if (setsockopt(handle,IPPROTO_TCP,TCP_NODELAY,reinterpret_cast<const char*>(&enabled),sizeof(enabled))==0)
+        logLine("Lobby TCP_NODELAY enabled");
+    else logLine("Lobby TCP_NODELAY failed (%d)",WSAGetLastError());
+}
 struct RaceRoutes {
     RaceAddress server;
     BYTE key[16];
